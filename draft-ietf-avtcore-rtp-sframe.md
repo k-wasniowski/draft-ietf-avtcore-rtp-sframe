@@ -120,14 +120,20 @@ The general RTP payload format for SFrame is depicted below.
 
 The first byte of the RTP payload is the SFrame payload descriptor.
 
-The S bit of the SFrame payload descriptor MUST be 0 for all fragments except for the first one of the SFrame frame.
+An SFrame frame protects one media frame and is carried in one or more RTP packets.
 
-The E bit of the SFrame payload descriptor MUST be 0 for all fragments except for the last one of the SFrame frame.
+The S bit of the SFrame payload descriptor MUST be 1 for the first RTP packet of the SFrame frame, and MUST be 0 for all its other RTP packets.
+
+The E bit of the SFrame payload descriptor MUST be 1 for the last RTP packet of the SFrame frame, and MUST be 0 for all its other RTP packets.
 
 An SFrame frame is protecting media content that can be either in a packetized format or in a raw format as defined by {{WebRTC_Encoded_Transform}}.
-The T bit of the SFrame payload descriptor MUST be 0 if the fragment comes from a raw format as defined by {{WebRTC_Encoded_Transform}}.
-The T bit of the SFrame payload descriptor MUST be 1 if the fragment comes from a packetized format.
-All fragments of an SFrame frame MUST have the same T bit value.
+The T bit of the SFrame payload descriptor MUST be 0 if the RTP packet comes from a raw format as defined by {{WebRTC_Encoded_Transform}}.
+The T bit of the SFrame payload descriptor MUST be 1 if the RTP packet comes from a packetized format.
+All RTP packets of an SFrame frame MUST have the same T bit value.
+
+When the T bit is 0, the RTP packets of the SFrame frame carry the successive fragments of a single SFrame ciphertext protecting the whole media frame.
+When the T bit is 1, each RTP packet of the SFrame frame carries a complete SFrame ciphertext, protecting the payload of one of the media RTP packets of the media frame.
+In both cases, the S and E bits delimit the SFrame frame, hence the media frame, and not the individual SFrame ciphertexts.
 
 The 5 remaining bits of the SFrame payload descriptor are reserved for future use.
 Senders MUST set them to 0 and receivers MUST ignore them.
@@ -146,9 +152,14 @@ if it is known that the omitted header extensions do not need to be duplicated o
 
 For a given SFrame frame to be sent, the following steps are done:
 
-1. Let content be the SFrame frame payload to be sent.
+1. Let content be the list of SFrame ciphertexts of the SFrame frame to be sent.
+   For a raw payload origin, content holds a single SFrame ciphertext protecting the whole media frame.
+   For a packetized payload origin, content holds one SFrame ciphertext per media RTP packet of the media frame.
 1. Let RTP metadata be the SFrame frame RTP metadata. It contains information such as payload type, timestamp, synchronization source, contributing sources, marker bit, header extensions, and payload origin.
-1. Fragment the content in a list of payloads so that RTP packets generated from them do not exceed the network maximum transmission unit size.
+1. Compute the list of payloads to be sent from content:
+   1. If the SFrame frame payload origin is raw, fragment the single SFrame ciphertext of content in a list of payloads so that RTP packets generated from them do not exceed the network maximum transmission unit size.
+   1. If the SFrame frame payload origin is packetized, let the list of payloads be content.
+      Each SFrame ciphertext MUST be small enough that the RTP packet generated from it does not exceed the network maximum transmission unit size.
 1. For each payload in the list, run the following steps:
    1. Let descriptor be an SFrame payload descriptor, initialized to a zero byte.
    1. Set the first bit S of the descriptor to 1 if the payload is first in the list and 0 otherwise.
@@ -181,43 +192,67 @@ For per-frame SFrame, the following steps are done on the sender side, with a me
 For per-packet SFrame, the following steps are done on the sender side, with a media frame as input:
 
 1. Generate a list of RTP packets from the media frame using the media-format-specific packetizer.
-   The packetizer can be made aware of the SFrame overhead so that packet payloads do not get further split when doing SFrame packetization,
-   to get a 1-1 match between the generated RTP packets and the SFrame encrypted sent RTP packets.
-1. For each RTP packet in the list, run the following steps:
-   1. Let payload be an SFrame ciphertext generated from the RTP packet payload.
-   1. Let RTP metadata be an SFrame frame RTP metadata.
-   1. Set the SFrame RTP metadata payload origin to packetized.
-   1. Set the SFrame RTP metadata other fields using the packet RTP header, including the marker bit.
-   1. Send the SFrame frame generated from payload and RTP metadata to the SFrame packetizer.
+   The packetizer MUST be made aware of the SFrame overhead so that each SFrame ciphertext fits in a single RTP packet,
+   which gives a 1-1 match between the generated RTP packets and the SFrame encrypted sent RTP packets.
+   Per-packet SFrame has no way to fragment an individual SFrame ciphertext, since the S and E bits delimit the SFrame frame and not the individual ciphertexts.
+1. Let packet be the last RTP packet in the list.
+1. Let payload be the list of SFrame ciphertexts generated from the payload of each RTP packet of the list, in the same order.
+1. Let RTP metadata be an SFrame frame RTP metadata.
+1. Set the SFrame RTP metadata payload origin to packetized.
+1. Set the SFrame RTP metadata marker bit if the packet has its marker bit set.
+1. Set the SFrame RTP metadata other fields (timestamp, payload type, RTP header extensions...) using the packet RTP header.
+1. Send the SFrame frame generated from payload and RTP metadata to the SFrame packetizer.
 
 ## RTP depacketization of SFrame {#rtp-depacketization-of-sframe}
 
-When receiving an RTP SFrame packet, the following steps are done:
+A receiver MUST discard an SFrame frame whose RTP packets do not all carry the same T bit value,
+an SFrame frame whose RTP packets do not all carry the same payload type,
+and an SFrame frame that fails to decrypt.
+A receiver SHOULD treat a discarded SFrame frame as a lost or corrupted media frame
+and rely on its normal recovery mechanisms (e.g., PLI/FIR for video), even though no RTP packet was lost.
 
-1. Add the packet to the set of received RTP packets.
-1. Sort the set in order of the RTP sequence number.
-1. Search for the smallest list of RTP packets in the set such that:
-   1. The packets are consecutive in sequence number.
-   1. The first packet of the list has its S bit set to 1.
-   1. The last packet of the list has its E bit set to 1.
-1. If there is no such list, abort these steps.
-1. Remove the selected RTP packets from the set of received RTP packets.
-1. If the T bits of each RTP packet of the list do not have the same value, abort these steps.
-1. If the payload types of each RTP packet of the list do not have the same value, abort these steps.
-1. For each RTP packet of the list, remove the first byte of the packet's payload.
-1. Let the SFrame payload be the concatenation of the payloads of each RTP packet of the list.
-1. Let the SFrame RTP metadata be computed from the RTP headers of the RTP packets of the list, in particular:
-   1. The RTP metadata's marker bit is set if the marker bit of the last RTP packet of the list is set.
-   1. The RTP metadata's payload origin is packetized if the T bit value is 1 and raw otherwise.
-1. Decrypt the SFrame payload to obtain the media decrypted data. If decryption fails, abort these steps.
-1. If the frame RTP metadata payload origin is raw, i.e., the T bits of each RTP packet of the list are 0, send the media frame created from the media decrypted data and SFrame RTP metadata to the receiving pipeline.
-1. Otherwise, run the following sub-steps:
-   1. Let depacketizer be a media-format-specific depacketizer selected from the frame payload type.
-   1. Send the media decrypted data and SFrame RTP metadata to the depacketizer.
-   1. If the depacketizer generates a media frame, send the media frame to the receiving pipeline.
+The procedure below describes one way of satisfying these requirements.
+Other schemes may be used as well, as long as the output for the same input is the same as the output of the procedure described here.
 
-Errors like inconsistent T bits, inconsistent payload types or decryption failures cause depacketization to fail and the corresponding frame to be discarded.
-The receiver SHOULD treat a discarded frame as a lost/corrupted frame and rely on its normal recovery mechanisms (e.g., PLI/FIR for video) even though no RTP packet was lost.
+`SFrame_depacketize(packet, buffer)`
+
+Input:
+
+packet:
+: a received RTP SFrame packet
+
+buffer:
+: the RTP SFrame packets received so far that have not been used to reassemble an SFrame frame
+
+Output:
+
+media frame:
+: a media frame given to the receiving pipeline, or nothing
+
+Steps:
+
+1. Add packet to buffer, and sort buffer in order of the RTP sequence number.
+1. Search buffer for the shortest list of RTP packets that are consecutive in sequence number,
+   whose first packet has its S bit set to 1, and whose last packet has its E bit set to 1.
+   If there is no such list, output nothing and stop.
+1. Remove the packets of the list from buffer.
+1. If the packets of the list do not all have the same T bit value, or do not all have the same payload type, output nothing and stop.
+1. Remove the first byte, the SFrame payload descriptor, from the payload of each packet of the list.
+1. Let metadata be the SFrame frame RTP metadata computed from the RTP headers of the packets of the list.
+   Its marker bit is set if the marker bit of the last packet of the list is set.
+   Its payload origin is packetized if the T bit value is 1, and raw otherwise.
+1. If the payload origin of metadata is raw, let plaintext be the result of decrypting the concatenation of the payloads of the packets of the list,
+   which is a single SFrame ciphertext.
+   If decryption fails, output nothing and stop.
+   Otherwise, output the media frame created from plaintext and metadata, and stop.
+1. The payload origin of metadata is packetized.
+   Let plaintexts be the results of decrypting the payload of each packet of the list, in sequence number order,
+   each of these payloads being a complete SFrame ciphertext.
+   If any of these decryptions fails, output nothing and stop.
+1. Let depacketizer be the media-format-specific depacketizer selected from the payload type of metadata.
+   Give plaintexts and metadata to depacketizer.
+   If depacketizer produces a media frame, output that media frame.
+   Otherwise, output nothing.
 
 ## SFrame metadata {#sframe-metadata}
 
@@ -331,7 +366,9 @@ The S, E and T bits of the SFrame payload descriptor are not covered by the SFra
 A middlebox modifying the S or E bits can prevent a frame from being reassembled, or can cause RTP packets of different frames to be reassembled together.
 In the latter case, SFrame decryption fails and the frame is discarded, which is a denial of service but does not compromise the media content.
 
-A middlebox modifying the T bit of all packets of a frame does not cause SFrame decryption to fail.
+A middlebox modifying the T bit of all packets of a frame carried in a single RTP packet does not cause SFrame decryption to fail,
+since that packet carries a complete SFrame ciphertext for both T bit values.
+For a frame carried in several RTP packets, modifying the T bit changes whether the payloads are decrypted as a single SFrame ciphertext or as one SFrame ciphertext per packet, which causes decryption to fail.
 The authentic decrypted data is then processed either as a raw media frame or as a packetized payload, depending on the T bit value chosen by the middlebox.
 Receivers cannot expect that the decrypted data is well-formed for the processing selected by the T bit and need to handle it as robustly as data received from the network.
 Applications that need to prevent this can bind the payload origin to the SFrame ciphertext by including it in the SFrame `metadata` input, as described in {{sframe-metadata}}.
